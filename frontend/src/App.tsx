@@ -12,7 +12,6 @@ import { SearchPage } from '@/pages/SearchPage'
 import { ChatPage } from '@/pages/ChatPage'
 import { AnalyticsPage } from '@/pages/AnalyticsPage'
 import { SettingsPage } from '@/pages/SettingsPage'
-import { UseCasesPage } from '@/pages/UseCasesPage'
 
 function App() {
   return (
@@ -29,7 +28,6 @@ function App() {
                       <Route path="/search" element={<SearchPage />} />
                       <Route path="/chat" element={<ChatPage />} />
                       <Route path="/analytics" element={<AnalyticsPage />} />
-                      <Route path="/use-cases" element={<UseCasesPage />} />
                       <Route path="/settings" element={<SettingsPage />} />
                     </Routes>
                   </Layout>

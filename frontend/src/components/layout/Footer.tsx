@@ -121,14 +121,6 @@ export function Footer() {
                 </a>
               </li>
               <li>
-                <Link 
-                  to="/use-cases" 
-                  className="text-on-surface-variant hover:text-primary transition-colors"
-                >
-                  Use Cases & Guides
-                </Link>
-              </li>
-              <li>
                 <a 
                   href="#" 
                   className="text-on-surface-variant hover:text-primary transition-colors"

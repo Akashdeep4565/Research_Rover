@@ -12,6 +12,8 @@ import type {
   Conversation,
   ConversationSummary,
   ConversationMessage,
+  DocumentItem,
+  PDFUploadResponse,
 } from '@/types'
 import {
   chatApi,
@@ -20,10 +22,37 @@ import {
   embeddingsApi,
   type ChatRequest,
   type ChatHistoryMessage,
+  type FileInfo,
 } from '@/services/api'
 import { useEmbedding } from '@/context/EmbeddingContext'
 
 const SESSION_STORAGE_KEY = 'research_rover_active_convo_id'
+
+// Feature flag: set to true to re-enable inbound PDF upload & PDF document selection in AI Chat
+export const ENABLE_PDF_UPLOAD = false
+
+// ── Helper functions for corpus CSV filtering and sorting (matching AnalyticsPage) ──
+function isCorpusCsv(filename: string): boolean {
+  const lower = filename.toLowerCase()
+  if (!lower.endsWith('.csv')) return false
+  if (lower.includes('_analysis_')) return false
+  if (lower.endsWith('_keyword_frequency.csv') || lower.endsWith('_keyword_presence_matrix.csv')) return false
+  if (lower.startsWith('temp_')) return false
+  return true
+}
+
+function getFileTimestamp(file: FileInfo): number {
+  if (typeof file.created_at === 'number') {
+    return file.created_at
+  }
+  if (typeof file.created_at === 'string') {
+    const num = Number(file.created_at)
+    if (!isNaN(num) && num > 0) return num
+    const parsed = new Date(file.created_at).getTime()
+    return isNaN(parsed) ? 0 : parsed
+  }
+  return 0
+}
 
 const getStoredConvoId = (): string | null => {
   try {
@@ -53,10 +82,16 @@ const initialMessage: ChatMessage = {
   timestamp: Date.now() - 60000,
 }
 
-const getInitialDatasetMessage = (filename: string): ChatMessage => ({
+const getInitialDatasetMessage = (
+  filename: string,
+  displayName?: string,
+  isPdf?: boolean
+): ChatMessage => ({
   id: `init-${filename}`,
   type: 'assistant',
-  content: `Hello! I'm ready to answer questions about **${filename}**.\n\nAsk about methodologies, findings, datasets, limitations, or comparisons between papers in this collection.`,
+  content: isPdf
+    ? `Hello! I'm ready to answer questions about the document **${displayName || filename}**.\n\nAsk about methodologies, key findings, conclusions, or specific sections in this paper. All answers include document-grounded page-level citations.`
+    : `Hello! I'm ready to answer questions about **${displayName || filename}**.\n\nAsk about methodologies, findings, datasets, limitations, or comparisons between papers in this collection.`,
   timestamp: Date.now(),
 })
 
@@ -118,6 +153,15 @@ interface ChatContextValue {
   regenerateResponse: () => Promise<void>
   clearConversation: () => void
 
+  // ─── Phase 4 Document & PDF Management ─────────────────────────────────────
+  availableDocuments: DocumentItem[]
+  selectedDocument: DocumentItem | null
+  isUploadingPdf: boolean
+  uploadError: string | null
+  uploadPdfDocument: (file: File) => Promise<PDFUploadResponse | null>
+  refreshDocuments: () => Promise<void>
+  refreshFiles: () => Promise<void>
+
   // ─── Phase 3B Persistent Conversation Management ───────────────────────────
   activeConversationId: string | null
   conversations: ConversationSummary[]
@@ -158,38 +202,156 @@ export function ChatProvider({ children }: { children: ReactNode }) {
   const [isLoading, setIsLoading] = useState(false)
   const [streamingStatus, setStreamingStatus] = useState<string | null>(null)
   const [availableFiles, setAvailableFiles] = useState<string[]>([])
+  const [availableDocuments, setAvailableDocuments] = useState<DocumentItem[]>([])
+  const [isUploadingPdf, setIsUploadingPdf] = useState(false)
+  const [uploadError, setUploadError] = useState<string | null>(null)
   const [error, setError] = useState('')
   const [hasEmbeddings, setHasEmbeddings] = useState(false)
 
   const abortControllerRef = useRef<AbortController | null>(null)
   const activeConvoIdRef = useRef<string | null>(activeConversationId)
   activeConvoIdRef.current = activeConversationId
+  const lastRefreshedMissingFileRef = useRef<string | null>(null)
 
-  // Load available CSV files once on mount
-  useEffect(() => {
-    filesApi
-      .list()
-      .then((files) => {
-        setAvailableFiles(
-          files.filter((f) => f.filename.endsWith('.csv')).map((f) => f.filename)
-        )
-      })
-      .catch((err) => console.error('Error loading files:', err))
+  const selectedDocument = availableDocuments.find((d) => d.id === selectedFile) || null
+
+  const refreshFiles = useCallback(async () => {
+    try {
+      const files: FileInfo[] = await filesApi.list()
+      const csvFiles = files.filter((f) => isCorpusCsv(f.filename))
+      csvFiles.sort((a, b) => getFileTimestamp(b) - getFileTimestamp(a))
+
+      const csvDocs: DocumentItem[] = csvFiles.map((f) => ({
+        id: f.filename,
+        type: 'csv',
+        display_name: f.filename,
+        file_size: f.size || 0,
+        created_at: getFileTimestamp(f),
+        has_embeddings: false,
+        status: 'ready',
+      }))
+
+      let visibleDocs: DocumentItem[] = csvDocs
+      if (ENABLE_PDF_UPLOAD) {
+        try {
+          const allDocs = await filesApi.listDocuments()
+          const pdfDocs = allDocs.filter((d) => d.type === 'pdf')
+          visibleDocs = [...pdfDocs, ...csvDocs]
+        } catch {
+          visibleDocs = csvDocs
+        }
+      }
+
+      setAvailableDocuments(visibleDocs)
+      setAvailableFiles(visibleDocs.map((d) => d.id))
+    } catch (err) {
+      console.error('Error loading corpus files:', err)
+    }
   }, [])
 
-  // When an embedding job finishes, auto-select it
+  const refreshDocuments = refreshFiles
+
+  // Load available corpus CSVs (and PDFs when enabled) once on mount
+  useEffect(() => {
+    refreshFiles()
+  }, [refreshFiles])
+
+  // Poll status for any PDF documents currently in 'indexing' state
+  useEffect(() => {
+    if (!ENABLE_PDF_UPLOAD) return
+    const indexingDocs = availableDocuments.filter((d) => d.type === 'pdf' && d.status === 'indexing')
+    if (indexingDocs.length === 0) return
+
+    let isMounted = true
+    const intervalId = setInterval(async () => {
+      try {
+        const updates = await Promise.all(
+          indexingDocs.map(async (doc) => {
+            try {
+              const status = await filesApi.getPdfStatus(doc.id)
+              return { docId: doc.id, status }
+            } catch (err) {
+              console.warn(`Failed to poll status for ${doc.id}:`, err)
+              return null
+            }
+          })
+        )
+
+        if (!isMounted) return
+
+        let hasChanges = false
+        setAvailableDocuments((prev) => {
+          const next = prev.map((doc) => {
+            const update = updates.find((u) => u && u.docId === doc.id)
+            if (update && update.status && update.status.status !== doc.status) {
+              hasChanges = true
+              return {
+                ...doc,
+                status: update.status.status,
+                has_embeddings: update.status.status === 'ready',
+                total_pages: update.status.total_pages ?? doc.total_pages,
+              }
+            }
+            return doc
+          })
+          return hasChanges ? next : prev
+        })
+      } catch (pollErr) {
+        console.warn('PDF status polling error:', pollErr)
+      }
+    }, 3000)
+
+    return () => {
+      isMounted = false
+      clearInterval(intervalId)
+    }
+  }, [availableDocuments])
+
+  // When an embedding job finishes, refresh file list and auto-select it
   useEffect(() => {
     if (!completedFile) return
     setAvailableFiles((prev) =>
       prev.includes(completedFile) ? prev : [completedFile, ...prev]
     )
+    setAvailableDocuments((prev) => {
+      if (prev.some((d) => d.id === completedFile)) return prev
+      const newDoc: DocumentItem = {
+        id: completedFile,
+        type: 'csv',
+        display_name: completedFile,
+        file_size: 0,
+        created_at: Date.now(),
+        has_embeddings: true,
+        status: 'ready',
+      }
+      return [newDoc, ...prev]
+    })
     setSelectedFile(completedFile)
-  }, [completedFile])
+    refreshFiles()
+  }, [completedFile, refreshFiles])
+
+  // Refresh file list if selectedFile is a CSV not yet present in availableFiles
+  useEffect(() => {
+    if (
+      selectedFile &&
+      selectedFile.toLowerCase().endsWith('.csv') &&
+      !availableFiles.includes(selectedFile) &&
+      lastRefreshedMissingFileRef.current !== selectedFile
+    ) {
+      lastRefreshedMissingFileRef.current = selectedFile
+      refreshFiles()
+    }
+  }, [selectedFile, availableFiles, refreshFiles])
 
   // Refresh embedding status when selectedFile changes
   useEffect(() => {
     if (!selectedFile) {
       setHasEmbeddings(false)
+      return
+    }
+    const currentDoc = availableDocuments.find((d) => d.id === selectedFile)
+    if (currentDoc && currentDoc.type === 'pdf') {
+      setHasEmbeddings(currentDoc.status === 'ready' && currentDoc.has_embeddings)
       return
     }
     let cancelled = false
@@ -204,7 +366,7 @@ export function ChatProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true
     }
-  }, [selectedFile, completedFile])
+  }, [selectedFile, completedFile, availableDocuments])
 
   // ─── Persistent Conversation Actions ────────────────────────────────────────
 
@@ -267,10 +429,28 @@ export function ChatProvider({ children }: { children: ReactNode }) {
 
       // Synchronize dataset association
       if (convo.dataset_filename) {
-        setSelectedFile(convo.dataset_filename)
+        const ds = convo.dataset_filename
+        setSelectedFile(ds)
         setAvailableFiles((prev) =>
-          prev.includes(convo.dataset_filename!) ? prev : [convo.dataset_filename!, ...prev]
+          prev.includes(ds) ? prev : [ds, ...prev]
         )
+        if (isCorpusCsv(ds)) {
+          setAvailableDocuments((prev) => {
+            if (prev.some((d) => d.id === ds)) return prev
+            return [
+              {
+                id: ds,
+                type: 'csv',
+                display_name: ds,
+                file_size: 0,
+                created_at: Date.now(),
+                has_embeddings: false,
+                status: 'ready',
+              },
+              ...prev,
+            ]
+          })
+        }
       } else {
         setSelectedFile(null)
       }
@@ -278,22 +458,40 @@ export function ChatProvider({ children }: { children: ReactNode }) {
       if (convo.messages && convo.messages.length > 0) {
         setMessages(convo.messages.map(mapConversationMessageToChatMessage))
       } else {
+        const convoDoc = convo.dataset_filename
+          ? availableDocuments.find((d) => d.id === convo.dataset_filename)
+          : null
         setMessages([
-          convo.dataset_filename ? getInitialDatasetMessage(convo.dataset_filename) : initialMessage,
+          convo.dataset_filename
+            ? getInitialDatasetMessage(
+                convo.dataset_filename,
+                convoDoc?.display_name,
+                convoDoc?.type === 'pdf'
+              )
+            : initialMessage,
         ])
       }
     } catch (err: any) {
       console.error(`Failed to load conversation ${conversationId}:`, err)
       setConversationError(err?.error || err?.message || 'Failed to load conversation')
       // Reset fallback message state
+      const fallbackDoc = selectedFile
+        ? availableDocuments.find((d) => d.id === selectedFile)
+        : null
       setMessages([
-        selectedFile ? getInitialDatasetMessage(selectedFile) : initialMessage,
+        selectedFile
+          ? getInitialDatasetMessage(
+              selectedFile,
+              fallbackDoc?.display_name,
+              fallbackDoc?.type === 'pdf'
+            )
+          : initialMessage,
       ])
       throw err
     } finally {
       setIsLoadingMessages(false)
     }
-  }, [selectedFile])
+  }, [selectedFile, availableDocuments])
 
   const createConversation = useCallback(async (
     title?: string,
@@ -310,8 +508,17 @@ export function ChatProvider({ children }: { children: ReactNode }) {
       setActiveConversationId(newConvo.id)
       setStoredConvoId(newConvo.id)
 
+      const convoDoc = newConvo.dataset_filename
+        ? availableDocuments.find((d) => d.id === newConvo.dataset_filename)
+        : null
       setMessages([
-        newConvo.dataset_filename ? getInitialDatasetMessage(newConvo.dataset_filename) : initialMessage,
+        newConvo.dataset_filename
+          ? getInitialDatasetMessage(
+              newConvo.dataset_filename,
+              convoDoc?.display_name,
+              convoDoc?.type === 'pdf'
+            )
+          : initialMessage,
       ])
       setConversationError(null)
 
@@ -377,7 +584,7 @@ export function ChatProvider({ children }: { children: ReactNode }) {
     })
   }, [loadConversations, openConversation])
 
-  // Dataset switching handler ensuring conversation isolation
+  // Dataset / Document switching handler ensuring conversation isolation
   const handleSetSelectedFile = (file: string | null) => {
     if (file === selectedFile) return
     setSelectedFile(file)
@@ -385,8 +592,15 @@ export function ChatProvider({ children }: { children: ReactNode }) {
     // Unbind active conversation if bound to a different dataset to avoid cross-dataset contamination
     setActiveConversationId(null)
     setStoredConvoId(null)
+    const targetDoc = file ? availableDocuments.find((d) => d.id === file) : null
     setMessages([
-      file ? getInitialDatasetMessage(file) : initialMessage,
+      file
+        ? getInitialDatasetMessage(
+            file,
+            targetDoc?.display_name,
+            targetDoc?.type === 'pdf'
+          )
+        : initialMessage,
     ])
     setError('')
     setConversationError(null)
@@ -396,8 +610,61 @@ export function ChatProvider({ children }: { children: ReactNode }) {
     setAvailableFiles((prev) =>
       prev.includes(filename) ? prev : [filename, ...prev]
     )
+    if (isCorpusCsv(filename)) {
+      setAvailableDocuments((prev) => {
+        if (prev.some((d) => d.id === filename)) return prev
+        return [
+          {
+            id: filename,
+            type: 'csv',
+            display_name: filename,
+            file_size: 0,
+            created_at: Date.now(),
+            has_embeddings: false,
+            status: 'ready',
+          },
+          ...prev,
+        ]
+      })
+    }
     handleSetSelectedFile(filename)
   }
+
+  const uploadPdfDocument = useCallback(async (file: File): Promise<PDFUploadResponse | null> => {
+    setIsUploadingPdf(true)
+    setUploadError(null)
+    try {
+      const res = await filesApi.uploadPdf(file)
+      // Optimistically register in document list
+      const newDocItem: DocumentItem = {
+        id: res.doc_id,
+        display_name: res.title || res.filename,
+        type: 'pdf',
+        has_embeddings: false,
+        status: res.status || 'indexing',
+        file_size: res.file_size,
+        total_pages: null,
+        created_at: Date.now() / 1000,
+      }
+      setAvailableDocuments((prev) => [newDocItem, ...prev.filter((d) => d.id !== res.doc_id)])
+      setAvailableFiles((prev) => [res.doc_id, ...prev.filter((f) => f !== res.doc_id)])
+      // Auto-select uploaded PDF
+      handleSetSelectedFile(res.doc_id)
+      refreshDocuments().catch(() => {})
+      return res
+    } catch (err: any) {
+      const errMsg =
+        err?.response?.data?.detail ||
+        err?.response?.data?.error ||
+        err?.message ||
+        'Failed to upload PDF document.'
+      setUploadError(errMsg)
+      console.error('PDF upload error:', err)
+      return null
+    } finally {
+      setIsUploadingPdf(false)
+    }
+  }, [refreshDocuments, availableDocuments])
 
   const stopGeneration = () => {
     if (abortControllerRef.current) {
@@ -411,6 +678,23 @@ export function ChatProvider({ children }: { children: ReactNode }) {
   const sendMessage = async (customText?: string) => {
     const textToSend = (customText ?? inputMessage).trim()
     if (!textToSend || isCreating || isLoading) return
+
+    // Guard against queries to PDF documents that are not yet ready
+    const activeDoc = availableDocuments.find((d) => d.id === selectedFile)
+    if (activeDoc && activeDoc.type === 'pdf') {
+      if (activeDoc.status === 'indexing') {
+        setError(
+          `The document "${activeDoc.display_name}" is currently indexing. Please wait until indexing completes before sending questions.`
+        )
+        return
+      }
+      if (activeDoc.status === 'failed') {
+        setError(
+          `The document "${activeDoc.display_name}" failed indexing and cannot be queried. Please choose another document or re-upload.`
+        )
+        return
+      }
+    }
 
     // Abort any existing in-flight request
     if (abortControllerRef.current) {
@@ -622,8 +906,17 @@ export function ChatProvider({ children }: { children: ReactNode }) {
     stopGeneration()
     setActiveConversationId(null)
     setStoredConvoId(null)
+    const currentDoc = selectedFile
+      ? availableDocuments.find((d) => d.id === selectedFile)
+      : null
     setMessages([
-      selectedFile ? getInitialDatasetMessage(selectedFile) : initialMessage,
+      selectedFile
+        ? getInitialDatasetMessage(
+            selectedFile,
+            currentDoc?.display_name,
+            currentDoc?.type === 'pdf'
+          )
+        : initialMessage,
     ])
     setError('')
     setConversationError(null)
@@ -637,6 +930,13 @@ export function ChatProvider({ children }: { children: ReactNode }) {
     setSelectedFile: handleSetSelectedFile,
     availableFiles,
     addAvailableFile,
+    availableDocuments,
+    selectedDocument,
+    isUploadingPdf,
+    uploadError,
+    uploadPdfDocument,
+    refreshDocuments,
+    refreshFiles,
     isLoading,
     streamingStatus,
     error,

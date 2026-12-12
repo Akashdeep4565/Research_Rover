@@ -3,8 +3,6 @@ import { Button } from '@/components/ui/button'
 import { useTheme } from '@/components/theme-provider'
 import { useSidebar } from '@/context/SidebarContext'
 import { useSystemStatus } from '@/context/SystemStatusContext'
-import { useSearch } from '@/context/SearchContext'
-import { useChat } from '@/context/ChatContext'
 import { 
   Bars3Icon,
   MoonIcon, 
@@ -13,7 +11,6 @@ import {
   BellIcon,
   UserCircleIcon,
   MagnifyingGlassIcon,
-  DocumentTextIcon,
 } from '@heroicons/react/24/outline'
 import { motion } from 'framer-motion'
 
@@ -23,10 +20,6 @@ export function Navbar() {
   const navigate = useNavigate()
   const { isCollapsed, toggleCollapse, isMobileOpen, toggleMobileOpen } = useSidebar()
   const { apiStatus } = useSystemStatus()
-  const { csvFilename } = useSearch()
-  const { selectedFile } = useChat()
-
-  const currentDataset = csvFilename || selectedFile
 
   const toggleTheme = () => {
     setTheme(theme === 'dark' ? 'light' : 'dark')
@@ -95,32 +88,18 @@ export function Navbar() {
           </NavLink>
         </nav>
 
-        {/* Right Section: Active Dataset, System Indicator & Actions */}
+        {/* Right Section: System Indicator & Actions */}
         <div className="flex items-center gap-2 sm:gap-3 shrink-0">
           {/* Quick Search Shortcut Trigger */}
           <button
             type="button"
             onClick={() => navigate('/search')}
             className="hidden xl:flex items-center gap-2 px-3 py-1.5 rounded-full bg-surface-container-lowest/80 dark:bg-slate-800/60 border border-outline-variant/40 text-on-surface-variant hover:text-on-surface hover:border-outline-variant transition-all text-xs font-medium shadow-sm"
-            title="Search papers (⌘K)"
+            title="Search papers"
           >
             <MagnifyingGlassIcon className="h-4 w-4 text-outline" />
             <span>Search corpus</span>
-            <kbd className="font-mono text-[10px] bg-surface-container px-1.5 py-0.5 rounded text-on-surface-variant border border-outline-variant/30">
-              ⌘K
-            </kbd>
           </button>
-
-          {/* Active Dataset Pill (Real value from context) */}
-          {currentDataset && (
-            <div 
-              className="hidden md:flex items-center gap-1.5 px-3 py-1 rounded-full bg-secondary-container/30 text-on-secondary-container dark:text-teal-200 border border-secondary/20 text-xs font-mono font-medium max-w-[200px] truncate"
-              title={`Active Dataset: ${currentDataset}`}
-            >
-              <DocumentTextIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
-              <span className="truncate">{currentDataset}</span>
-            </div>
-          )}
 
           {/* Real System Status Pulse Indicator */}
           <div 

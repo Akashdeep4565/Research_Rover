@@ -176,7 +176,7 @@ const NETWORK_THEME: Record<ThemeMode, {
     nodeStroke: 'rgba(255,255,255,0.2)',
   },
   light: {
-    bg: '#f8fafc',
+    bg: '#ffffff',
     edge: '#334155',
     label: '#1e293b',
     labelStroke: 'rgba(255,255,255,0.92)',
@@ -788,7 +788,7 @@ export function AnalyticsPage() {
           background:
             theme === 'dark'
               ? 'linear-gradient(135deg, #020617 0%, #0f172a 50%, #0c1830 100%)'
-              : 'linear-gradient(135deg, #f8fafc 0%, #eef2ff 50%, #e0f2fe 100%)',
+              : 'linear-gradient(135deg, #ffffff 0%, #eef2ff 50%, #e0f2fe 100%)',
           boxShadow:
             theme === 'dark'
               ? '0 0 0 1px rgba(148,163,184,0.07), 0 24px 80px rgba(2,6,23,0.6)'
@@ -1805,7 +1805,7 @@ function NetworkGraph({
   return (
     <div
       className={`relative overflow-hidden ${className || ''}`}
-      style={{ background: tokens.bg }}
+      style={{ background: '#ffffff' }}
     >
       <svg
         ref={setSvg}
@@ -1819,7 +1819,7 @@ function NetworkGraph({
         onPointerUp={handlePointerUp}
         onPointerLeave={handlePointerUp}
       >
-        <rect width={width} height={height} fill={tokens.bg} />
+        <rect width={width} height={height} fill="#ffffff" />
 
         {/* Edges */}
         {edges.map((edge, i) => {

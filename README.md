@@ -89,6 +89,8 @@ PUBMED_API_KEY="your_pubmed_api_key_here"
 
 ### Installation
 
+> For complete, step-by-step setup instructions (Python 3.12 virtual environment, environment variables, Vite proxy, health checks, and troubleshooting), see **[INSTALLATION.md](./INSTALLATION.md)**.
+
 1. **Clone the repository**
    ```bash
    git clone https://github.com/yourusername/Research-Rover.git
